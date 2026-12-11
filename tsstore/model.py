@@ -153,6 +153,45 @@ def normalize_range(body: dict) -> tuple[int | None, int | None]:
     return f, t
 
 
+INT64_MIN = -(2 ** 63)
+INT64_MAX = 2 ** 63 - 1
+
+
+def normalize_lock_range(body: dict) -> tuple[int, int]:
+    """取证保留锁的**有限**毫秒闭区间：两端都必须给出且可编码为 int64。"""
+    t_from = body.get("from", body.get("start", body.get("from_ms")))
+    t_to = body.get("to", body.get("end", body.get("to_ms")))
+    f = _norm_ts(t_from, "from")
+    t = _norm_ts(t_to, "to")
+    if f is None or t is None:
+        raise BadRequest("保留锁必须同时给出有限的 from/to 毫秒边界（闭区间）")
+    for name, v in (("from", f), ("to", t)):
+        if v < INT64_MIN or v > INT64_MAX:
+            raise BadRequest(f"{name} 超出 int64 毫秒范围: {v}")
+    if f > t:
+        raise BadRequest(f"区间非法: from({f}) > to({t})；区间为闭区间")
+    return f, t
+
+
+def normalize_lock_id(body: dict) -> str:
+    """锁号可写作 lock_id / id / name（兼容既有命名习惯）。"""
+    raw = None
+    for key in ("lock_id", "id", "name"):
+        if body.get(key) is not None:
+            raw = body.get(key)
+            break
+    if raw is None:
+        raise BadRequest("保留锁缺少锁号（lock_id）")
+    lock_id = str(raw).strip()
+    if not lock_id:
+        raise BadRequest("锁号不能为空")
+    if len(lock_id) > 128:
+        raise BadRequest("锁号过长（>128）")
+    if "/" in lock_id or "\x00" in lock_id:
+        raise BadRequest("锁号不能包含 '/' 或 NUL 字符")
+    return lock_id
+
+
 def _norm_ts(v, name: str) -> int | None:
     if v is None:
         return None

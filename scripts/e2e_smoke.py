@@ -151,6 +151,62 @@ def headline_scenario(base: str) -> None:
     print("[e2e] 核心场景全部通过")
 
 
+def lock_scenario(base: str) -> None:
+    """取证保留锁：建/查/暂缓墓碑/解锁生效/快照读数/错误码。"""
+    _, w = call(base, "POST", "/api/v1/write", {"samples": [
+        {"metric": "ev.metric", "labels": {"case": "c1"}, "ts": 1000, "value": 1.0},
+        {"metric": "ev.metric", "labels": {"case": "c1"}, "ts": 2000, "value": 2.0},
+        {"metric": "ev.metric", "labels": {"case": "c2"}, "ts": 1000, "value": 9.0},
+    ]}, expect=200)
+    assert w["accepted"] == 3
+
+    _, lk = call(base, "POST", "/api/v1/locks", {
+        "lock_id": "ev-case", "metric": "ev.metric",
+        "matchers": [{"key": "case", "op": "=", "value": "c1"}],
+        "from": 1000, "to": 2000}, expect=201)
+    assert lk["lock"]["active"] and lk["protected_visible"] == 2, lk
+    _, snap = call(base, "POST", "/api/v1/snapshots", {"name": "lock-snap"}, expect=201)
+    sid = snap["id"]
+
+    # 重叠墓碑：暂缓，不屏蔽受护点，但 c2 区间外不被命中
+    _, t = call(base, "POST", "/api/v1/tombstones", {
+        "metric": "ev.metric", "labels": {"case": "c1"}, "from": 1000, "to": 2000},
+        expect=201)
+    assert t["deferred"] is True and t["visible_hidden"] == 0 and t["deferred_visible"] == 2, t
+    _, q = call(base, "POST", "/api/v1/query",
+                {"metric": "ev.metric", "labels": {"case": "c1"}})
+    assert q["count"] == 2, q
+
+    # 重号 / 非法区间 / 未知解锁 -> 错误
+    st, e = call(base, "POST", "/api/v1/locks", {"lock_id": "ev-case", "from": 0, "to": 1})
+    assert st == 409 and e["details"]["seq_bumped"] is False, e
+    st, _ = call(base, "POST", "/api/v1/locks", {"lock_id": "x", "from": 5, "to": 1})
+    assert st == 400
+    st, e = call(base, "DELETE", "/api/v1/locks/never")
+    assert st == 409, e
+
+    # 快照下查在用锁与受护点数
+    _, sl = call(base, "GET", f"/api/v1/locks?snapshot_id={sid}")
+    assert sl["active_count"] == 1 and sl["locks"][0]["lock_id"] == "ev-case", sl
+
+    # 解锁 -> 墓碑立即生效，受护点被屏蔽
+    _, rel = call(base, "DELETE", f"/api/v1/locks/ev-case")
+    assert rel["lock"]["active"] is False and rel["protected_visible"] == 0, rel
+    _, q = call(base, "POST", "/api/v1/query",
+                {"metric": "ev.metric", "labels": {"case": "c1"}})
+    assert q["count"] == 0, q
+    # 快照仍读受护原值
+    _, qs = call(base, "POST", "/api/v1/query", {
+        "metric": "ev.metric", "labels": {"case": "c1"}, "snapshot_id": sid})
+    assert qs["count"] == 2, qs
+    # 同毫秒方可补写
+    _, w2 = call(base, "POST", "/api/v1/write", {"samples": [
+        {"metric": "ev.metric", "labels": {"case": "c1"}, "ts": 1000, "value": 11.0}]},
+        expect=200)
+    assert w2["accepted"] == 1, w2
+    print("[e2e] 取证保留锁场景全部通过")
+
+
 def fixture_recovery_scenario(work: Path) -> None:
     fixture_dir = work / "fixture-disk"
     r = subprocess.run([PY, "-m", "tsstore.cli", "fixture", "--out", str(fixture_dir),
@@ -191,6 +247,55 @@ def fixture_recovery_scenario(work: Path) -> None:
         log.close()
 
 
+def lock_fixture_scenario(work: Path) -> None:
+    """异常锁盘面：生成 -> 恢复 -> 再恢复一致 -> 起服务读锁态/快照。"""
+    fixture_dir = work / "lock-fixture-disk"
+    r = subprocess.run([PY, "-m", "tsstore.cli", "fixture", "--out", str(fixture_dir),
+                        "--kind", "locks", "--force"], cwd=str(ROOT),
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    manifest = json.loads((fixture_dir / "FIXTURE.json").read_text())
+
+    def recover() -> dict:
+        p = subprocess.run([PY, "-m", "tsstore.cli", "recover", "--data-dir",
+                            str(fixture_dir), "--json"], cwd=str(ROOT),
+                           capture_output=True, text=True)
+        assert p.returncode == 0, p.stdout + p.stderr
+        return json.loads(p.stdout)
+
+    rep = recover()
+    assert rep["wal"]["truncate_offset"] == manifest["wal"]["torn_frame_offset"]
+    assert {d["tx_id"] for d in rep["discarded_transactions"]} == {10, 11, 12, 20}
+    assert not (fixture_dir / "segments" / "tmp" / "compact-deadbeef.dat.tmp").exists()
+    rep2 = recover()
+    assert rep2["wal"]["truncated"] is False and rep2["removed_residuals"] == []
+
+    log = open(work / "lock-fixture-server.log", "wb")
+    proc = start_server(fixture_dir, 18082, log)
+    try:
+        base = "http://127.0.0.1:18082"
+        _, locks = call(base, "GET", "/api/v1/locks")
+        ids = {x["lock_id"] for x in locks["locks"]}
+        assert ids == {"L-open", "L-seg"}, locks
+        _, q = call(base, "POST", "/api/v1/query",
+                    {"from": -10**9, "to": 10**9, "limit": 10000})
+        got = {(x["metric"], x["ts"], x["value"]) for x in q["samples"]}
+        exp = {(x["metric"], x["ts"], x["value"])
+               for x in manifest["expected"]["head_visible_samples"]}
+        assert got == exp, f"锁盘面恢复后头视图不符:\n got={got}\n exp={exp}"
+        _, qs = call(base, "POST", "/api/v1/query",
+                     {"from": -10**9, "to": 10**9, "limit": 10000,
+                      "snapshot_id": "snap-fixture"})
+        got_s = {(x["metric"], x["ts"], x["value"]) for x in qs["samples"]}
+        exp_s = {(x["metric"], x["ts"], x["value"])
+                 for x in manifest["expected"]["snapshot_visible_samples"]}
+        assert got_s == exp_s, f"锁盘面快照视图不符:\n got={got_s}\n exp={exp_s}"
+        print("[e2e] 保留锁异常盘面恢复 + 服务读数通过")
+    finally:
+        stop(proc)
+        log.close()
+
+
 def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="ts-e2e-"))
     log = open(work / "main-server.log", "wb")
@@ -198,9 +303,11 @@ def main() -> int:
     try:
         proc = start_server(work / "data", 18080, log)
         headline_scenario("http://127.0.0.1:18080")
+        lock_scenario("http://127.0.0.1:18080")
         stop(proc)
         proc = None
         fixture_recovery_scenario(work)
+        lock_fixture_scenario(work)
         print(f"[e2e] 全部通过，工作目录保留于 {work}")
         return 0
     except AssertionError as e:

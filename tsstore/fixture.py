@@ -214,3 +214,213 @@ def build_fixture(out: str | os.PathLike, *, seed: int = SEED, force: bool = Fal
     (out / "FIXTURE.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return manifest
+
+
+# --------------------------------------------------------------------------
+# 取证保留锁异常盘面：未提交建解锁、锁/墓碑乱序提交、WAL 尾半写、临时残件
+# --------------------------------------------------------------------------
+
+def _lock_frame(tx: int, lock_id: str, spec: dict) -> bytes:
+    return C.encode_frame(C.F_LOCK, C.lock_payload(tx, lock_id, spec))
+
+
+def _unlock_frame(tx: int, lock_id: str) -> bytes:
+    return C.encode_frame(C.F_UNLOCK, C.unlock_payload(tx, lock_id))
+
+
+def build_lock_fixture(out: str | os.PathLike, *, seed: int = SEED,
+                       force: bool = False) -> dict:
+    """生成包含取证保留锁异常的固定盘面。
+
+    * 锁与墓碑**乱序提交**：COMMIT 的文件顺序为 ``1,3,2,4``（锁 seq=2 的
+      提交帧排在墓碑 seq=3 之后），恢复须按 seq 重排后重建“墓碑被锁暂缓”；
+    * 未提交的建锁 ``L-ghost``、未提交的解锁 ``L-open``、未提交的脏样本
+      一律作废（不得改变锁态）；
+    * WAL 尾半写 SAMPLE 帧 + 杂散字节，恢复报截断偏移并截断；
+    * 压实临时残件与半写 state；
+    * 合法已封段含仍在用的 ``L-seg`` 与受其保护的暂缓墓碑；
+    * 固定快照清单 ``snap-fixture``（边界 seq=3，即解锁前）用于校验快照读数。
+    """
+    out = Path(out)
+    if out.exists() and any(out.iterdir()) and not force:
+        raise FileExistsError(f"fixture 目录非空（加 --force 覆盖）: {out}")
+    for d in ("wal", "segments/tmp", "meta", "snapshots"):
+        (out / d).mkdir(parents=True, exist_ok=True)
+
+    wal = bytearray()
+    offsets: dict[str, int] = {}
+
+    def emit(b: bytes, tag: str | None = None) -> int:
+        off = len(wal)
+        wal.extend(b)
+        if tag:
+            offsets[tag] = off
+        return off
+
+    h1 = {"host": "h1", "env": "prod"}
+    h2 = {"host": "h2", "env": "prod"}
+    h3 = {"host": "h3", "env": "prod"}
+
+    # ---- tx=1 seq=1：三条样本 -------------------------------------------
+    emit(_begin(1), "begin_tx1")
+    emit(_sample_frame(1, "cpu.usage", h1, 1000, 10.0), "sample_tx1_a")
+    emit(_sample_frame(1, "cpu.usage", h1, 2000, 20.0), "sample_tx1_b")
+    emit(_sample_frame(1, "cpu.usage", h2, 1000, 5.0), "sample_tx1_c")
+    emit(_commit(1, 1), "commit_tx1_seq1")
+
+    # ---- 交错：tx=3（墓碑 seq=3）先提交，tx=2（锁 seq=2）后提交 ---------
+    emit(_begin(2), "begin_tx2_lock")
+    emit(_lock_frame(2, "L-case", {
+        "metric": "cpu.usage",
+        "matchers": [{"key": "host", "op": "=", "value": "h1"}],
+        "from": 1000, "to": 2000,
+    }), "lock_tx2_Lcase")
+
+    emit(_begin(3), "begin_tx3_tomb")
+    emit(_tomb_frame(3, {
+        "metric": "cpu.usage",
+        "matchers": [{"key": "host", "op": "=", "value": "h1"}],
+        "from": 1000, "to": 2000,
+    }), "tomb_tx3")
+    emit(_commit(3, 3, C.KIND_TOMBSTONE), "commit_tx3_seq3")   # 文件序第 2 个提交
+    emit(_commit(2, 2, C.KIND_LOCK), "commit_tx2_seq2")        # 乱序：晚于 seq=3
+
+    # ---- tx=4 seq=4：解锁 -> 暂缓墓碑生效（守卫=max(3,4)=4） ------------
+    emit(_begin(4), "begin_tx4_unlock")
+    emit(_unlock_frame(4, "L-case"), "unlock_tx4_Lcase")
+    emit(_commit(4, 4, C.KIND_UNLOCK), "commit_tx4_seq4")
+
+    # ---- tx=5 seq=5：解锁后同毫秒补写新值，应可见 -----------------------
+    emit(_begin(5), "begin_tx5_backfill")
+    emit(_sample_frame(5, "cpu.usage", h1, 1000, 11.0), "sample_tx5_backfill")
+    emit(_commit(5, 5), "commit_tx5_seq5")
+
+    # ---- tx=6 seq=6 / tx=7 seq=7 / tx=8 seq=8：在用锁保护的 h3 ---------
+    emit(_begin(6), "begin_tx6")
+    emit(_sample_frame(6, "cpu.usage", h3, 500, 50.0), "sample_tx6_h3")
+    emit(_commit(6, 6), "commit_tx6_seq6")
+    emit(_begin(7), "begin_tx7_lock")
+    emit(_lock_frame(7, "L-open", {
+        "metric": "cpu.usage",
+        "matchers": [{"key": "host", "op": "=", "value": "h3"}],
+        "from": 0, "to": 1000,
+    }), "lock_tx7_Lopen")
+    emit(_commit(7, 7, C.KIND_LOCK), "commit_tx7_seq7")
+    emit(_begin(8), "begin_tx8_tomb")
+    emit(_tomb_frame(8, {
+        "metric": "cpu.usage",
+        "matchers": [{"key": "host", "op": "=", "value": "h3"}],
+        "from": 0, "to": 1000,
+    }), "tomb_tx8")
+    emit(_commit(8, 8, C.KIND_TOMBSTONE), "commit_tx8_seq8")   # 被 L-open 暂缓
+
+    # ---- 未提交：建锁 L-ghost / 解锁 L-open / 脏样本 777 ----------------
+    emit(_begin(10), "begin_tx10")
+    emit(_lock_frame(10, "L-ghost", {
+        "metric": "cpu.usage", "matchers": [], "from": 0, "to": 9999,
+    }), "lock_tx10_uncommitted")
+    emit(_begin(11), "begin_tx11")
+    emit(_unlock_frame(11, "L-open"), "unlock_tx11_uncommitted")
+    emit(_begin(12), "begin_tx12")
+    emit(_sample_frame(12, "cpu.usage", h1, 9000, 777.0), "sample_tx12_uncommitted")
+
+    # ---- WAL 尾半写 + 杂散字节 ------------------------------------------
+    emit(_begin(20), "begin_tx20")
+    torn_full = _sample_frame(20, "disk.io", {"host": "h1", "dev": "sda"},
+                              777, 42.0)
+    torn_offset = len(wal)
+    wal += torn_full[: max(12, len(torn_full) // 2)]
+    wal += b"\xde\xad\xbe\xef\x00"
+
+    (out / "wal" / "wal.log").write_bytes(bytes(wal))
+
+    # ---- 合法已封段：仍在用的 L-seg 暂缓其后的墓碑 ----------------------
+    seg = bytearray()
+    seg += _begin(30)
+    seg += _sample_frame(30, "net.rx", {"host": "h1", "iface": "eth0"}, 500, 123.45)
+    seg += _commit(30, 10)
+    seg += _begin(31)
+    seg += _lock_frame(31, "L-seg", {
+        "metric": "net.rx", "matchers": [], "from": 0, "to": 1000,
+    })
+    seg += _commit(31, 11, C.KIND_LOCK)
+    seg += _begin(32)
+    seg += _tomb_frame(32, {
+        "metric": "net.rx", "matchers": [], "from": 0, "to": 1000,
+    })
+    seg += _commit(32, 12, C.KIND_TOMBSTONE)   # 暂缓（L-seg 未解除）
+    (out / "segments" / "seg-000001-lockfixture.dat").write_bytes(bytes(seg))
+
+    # ---- 固定快照清单：边界 seq=3（解锁之前） ---------------------------
+    snap_dir = out / "snapshots" / "snap-fixture"
+    (snap_dir / "pin").mkdir(parents=True, exist_ok=True)
+    (snap_dir / "snapshot.json").write_text(json.dumps({
+        "id": "snap-fixture", "name": "pre-release", "seq": 3,
+        "created_ms": 1700000000003, "files": [],
+        "rotated_wal_segment": None,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # ---- 压实残件与半写 meta -------------------------------------------
+    (out / "segments" / "tmp" / "compact-deadbeef.dat.tmp").write_bytes(
+        b"TS1F\x00\x00\x00\x05\x10junk-not-a-real-frame")
+    (out / "segments" / "compact-residual-000002.tmp").write_bytes(
+        bytes(range(256)) * 4)
+    (out / "meta" / "state.json.tmp").write_text(
+        '{"next_seq": 50, "next_tx_id": 999, "half":', encoding="utf-8")
+    (out / "meta" / "state.json").write_text(
+        json.dumps({"schema_version": 1, "next_seq": 50, "next_tx_id": 999,
+                    "compact_gen": 0}), encoding="utf-8")
+
+    manifest = {
+        "seed": seed,
+        "kind": "lock-forensics",
+        "wal": {
+            "path": "wal/wal.log",
+            "size": len(wal),
+            "torn_frame_offset": torn_offset,
+            "offsets": offsets,
+        },
+        "segment": "segments/seg-000001-lockfixture.dat",
+        "residuals": [
+            "segments/tmp/compact-deadbeef.dat.tmp",
+            "segments/compact-residual-000002.tmp",
+            "meta/state.json.tmp",
+        ],
+        "snapshot": {"id": "snap-fixture", "seq": 3},
+        "expected": {
+            "committed_tx_ids": [1, 2, 3, 4, 5, 6, 7, 8, 30, 31, 32],
+            "discarded_tx_ids": [10, 11, 12, 20],
+            "out_of_order": [{"tx_id": 2, "seq": 2, "after_seq": 3}],
+            "max_seq": 12,
+            "next_seq_after_recovery": 13,
+            "locks_after_recovery": [
+                {"lock_id": "L-case", "seq": 2, "active": False, "release_seq": 4},
+                {"lock_id": "L-open", "seq": 7, "active": True, "release_seq": None},
+                {"lock_id": "L-seg", "seq": 11, "active": True, "release_seq": None},
+            ],
+            "deferred_tombstones": [
+                {"tx_id": 3, "seq": 3, "defer_lock_ids": ["L-case"],
+                 "effective_seq": 4},
+                {"tx_id": 8, "seq": 8, "defer_lock_ids": ["L-open"],
+                 "effective_seq": None},
+                {"tx_id": 32, "seq": 12, "defer_lock_ids": ["L-seg"],
+                 "effective_seq": None},
+            ],
+            "head_visible_samples": [
+                {"metric": "cpu.usage", "labels": h1, "ts": 1000, "value": 11.0},
+                {"metric": "cpu.usage", "labels": h2, "ts": 1000, "value": 5.0},
+                {"metric": "cpu.usage", "labels": h3, "ts": 500, "value": 50.0},
+                {"metric": "net.rx", "labels": {"host": "h1", "iface": "eth0"},
+                 "ts": 500, "value": 123.45},
+            ],
+            "snapshot_visible_samples": [
+                {"metric": "cpu.usage", "labels": h1, "ts": 1000, "value": 10.0},
+                {"metric": "cpu.usage", "labels": h1, "ts": 2000, "value": 20.0},
+                {"metric": "cpu.usage", "labels": h2, "ts": 1000, "value": 5.0},
+            ],
+            "discarded_sample_values": [777.0, 42.0],
+        },
+    }
+    (out / "FIXTURE.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest

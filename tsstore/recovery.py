@@ -20,8 +20,9 @@ from pathlib import Path
 
 from . import codec as C
 from .codec import (
-    F_ABORT, F_BEGIN, F_COMMIT, F_CP_BEGIN, F_CP_END, F_CP_POINT, F_CP_SERIES,
-    F_CP_TOMB, F_SAMPLE, F_TOMBSTONE, FrameHit, scan_file,
+    F_ABORT, F_BEGIN, F_COMMIT, F_CP_BEGIN, F_CP_END, F_CP_LOCK, F_CP_POINT,
+    F_CP_SERIES, F_CP_TOMB, F_LOCK, F_SAMPLE, F_TOMBSTONE, F_UNLOCK,
+    FrameHit, scan_file,
 )
 
 TEMP_SUFFIXES = (".tmp", ".part")
@@ -186,6 +187,14 @@ class TxnInfo:
     def n_tombstones(self) -> int:
         return sum(1 for r in self.records if r.get("_kind") == "tombstone")
 
+    @property
+    def n_locks(self) -> int:
+        return sum(1 for r in self.records if r.get("_kind") == "lock")
+
+    @property
+    def n_unlocks(self) -> int:
+        return sum(1 for r in self.records if r.get("_kind") == "unlock")
+
 
 @dataclass
 class CheckpointInfo:
@@ -196,6 +205,7 @@ class CheckpointInfo:
     points: list[dict]
     tombs: list[dict]
     complete: bool
+    locks: list[dict] = field(default_factory=list)
 
 
 def _assemble(frames: list[FrameHit], source: str) -> tuple[dict[int, TxnInfo], list[dict], CheckpointInfo | None, list[dict]]:
@@ -203,6 +213,7 @@ def _assemble(frames: list[FrameHit], source: str) -> tuple[dict[int, TxnInfo], 
     cp_series: list[dict] = []
     cp_points: list[dict] = []
     cp_tombs: list[dict] = []
+    cp_locks: list[dict] = []
     cp_begin: dict | None = None
     cp_end_seq: int | None = None
     decode_errors: list[dict] = []
@@ -235,6 +246,14 @@ def _assemble(frames: list[FrameHit], source: str) -> tuple[dict[int, TxnInfo], 
                 rec = C.parse_tombstone(p, with_tx=True)
                 rec["_kind"] = "tombstone"
                 tx(rec["tx_id"]).records.append(rec)
+            elif t == F_LOCK:
+                rec = C.parse_lock(p, with_tx=True)
+                rec["_kind"] = "lock"
+                tx(rec["tx_id"]).records.append(rec)
+            elif t == F_UNLOCK:
+                rec = C.parse_unlock(p)
+                rec["_kind"] = "unlock"
+                tx(rec["tx_id"]).records.append(rec)
             elif t == F_CP_BEGIN:
                 r = C.BinReader(p)
                 cp_begin = {"seq": r.u64(), "created_ms": r.u64()}
@@ -257,6 +276,8 @@ def _assemble(frames: list[FrameHit], source: str) -> tuple[dict[int, TxnInfo], 
                 seq = r.u64()
                 spec = _parse_tomb_body(p[r.pos:])
                 cp_tombs.append({"seq": seq, "spec": spec})
+            elif t == F_CP_LOCK:
+                cp_locks.append(C.parse_cp_lock(p))
             elif t == F_CP_END:
                 r = C.BinReader(p)
                 cp_end_seq = r.u64()
@@ -270,7 +291,7 @@ def _assemble(frames: list[FrameHit], source: str) -> tuple[dict[int, TxnInfo], 
         cp = CheckpointInfo(
             path=source, seq=seq, created_ms=cp_begin["created_ms"],
             series=cp_series, points=cp_points, tombs=cp_tombs,
-            complete=cp_end_seq is not None,
+            complete=cp_end_seq is not None, locks=cp_locks,
         )
     return txns, decode_errors, cp, []
 
@@ -395,7 +416,9 @@ def repair_disk(root: str | os.PathLike, *, write_report: bool = True) -> dict:
     for tid, info in sorted(all_txns.items()):
         base = {"tx_id": tid, "source": info.source,
                 "sample_records": info.n_samples,
-                "tombstone_records": info.n_tombstones}
+                "tombstone_records": info.n_tombstones,
+                "lock_records": info.n_locks,
+                "unlock_records": info.n_unlocks}
         if info.committed:
             committed.append({**base, "seq": info.seq, "kind": info.kind,
                               "commit_offset": info.commit_offset})
@@ -415,9 +438,12 @@ def repair_disk(root: str | os.PathLike, *, write_report: bool = True) -> dict:
 
     retained_samples = sum(c["sample_records"] for c in committed)
     retained_tombs = sum(c["tombstone_records"] for c in committed)
+    retained_locks = sum(c["lock_records"] for c in committed)
+    retained_unlocks = sum(c["unlock_records"] for c in committed)
     if best_cp is not None:
         retained_samples += len(best_cp.points)
         retained_tombs += len(best_cp.tombs)
+        retained_locks += len(best_cp.locks)
 
     report = {
         "schema_version": 1,
@@ -431,7 +457,8 @@ def repair_disk(root: str | os.PathLike, *, write_report: bool = True) -> dict:
                         "complete": best_cp.complete,
                         "series": len(best_cp.series),
                         "points": len(best_cp.points),
-                        "tombstones": len(best_cp.tombs)}
+                        "tombstones": len(best_cp.tombs),
+                        "locks": len(best_cp.locks)}
                        if best_cp is not None else None),
         "transactions": {
             "seen": len(all_txns),
@@ -445,6 +472,8 @@ def repair_disk(root: str | os.PathLike, *, write_report: bool = True) -> dict:
         "retained": {
             "sample_records": retained_samples,
             "tombstone_records": retained_tombs,
+            "lock_records": retained_locks,
+            "unlock_records": retained_unlocks,
             "max_seq": max_seq,
             "max_tx_id": max_tx,
         },

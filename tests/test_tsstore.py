@@ -17,7 +17,7 @@ from pathlib import Path
 
 from tsstore.api import build_server
 from tsstore.engine import Engine
-from tsstore.fixture import build_fixture
+from tsstore.fixture import build_fixture, build_lock_fixture
 from tsstore.model import Matcher, normalize_labels, series_uid
 from tsstore.recovery import repair_disk
 
@@ -402,6 +402,224 @@ class FixtureRecoveryTests(unittest.TestCase):
             engine.close()
 
 
+class LockSemanticsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ts-lock-")
+        self.dir = Path(self.tmp) / "data"
+        self.engine = Engine.open(self.dir)
+        self.engine.write_samples([
+            {"metric": "cpu", "labels": {"host": "h1"}, "ts": 1000, "value": 1.0},
+            {"metric": "cpu", "labels": {"host": "h1"}, "ts": 2000, "value": 2.0},
+            {"metric": "cpu", "labels": {"host": "h2"}, "ts": 1000, "value": 9.0},
+        ])  # seq 1
+
+    def tearDown(self):
+        self.engine.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_create_list_release_and_errors_do_not_bump_seq(self):
+        r = self.engine.create_lock({
+            "lock_id": "case-1", "metric": "cpu",
+            "matchers": [{"key": "host", "op": "=", "value": "h1"}],
+            "from": 1000, "to": 2000})
+        self.assertEqual(r["lock"]["seq"], 2)
+        self.assertEqual(r["protected_visible"], 2)
+        self.assertEqual(self.engine.next_seq, 3)
+
+        lst = self.engine.list_locks()
+        self.assertEqual([x["lock_id"] for x in lst["locks"]], ["case-1"])
+        self.assertTrue(lst["locks"][0]["active"])
+
+        # 重号：409 且不升序号
+        with self.assertRaises(Exception) as cm:
+            self.engine.create_lock({"lock_id": "case-1", "from": 0, "to": 1})
+        self.assertEqual(cm.exception.status, 409)
+        self.assertFalse(cm.exception.details["seq_bumped"])
+        self.assertEqual(self.engine.next_seq, 3)
+
+        # 非法区间 / 缺边界：400 且不升序号
+        for bad in ({"lock_id": "x", "from": 5, "to": 1},
+                    {"lock_id": "x", "from": 5},
+                    {"lock_id": "x", "to": 5},
+                    {}):
+            with self.assertRaises(Exception) as cm:
+                self.engine.create_lock(bad)
+            self.assertEqual(cm.exception.status, 400, bad)
+        self.assertEqual(self.engine.next_seq, 3)
+
+        rel = self.engine.release_lock("case-1")
+        self.assertEqual(rel["lock"]["release_seq"], 3)
+        self.assertFalse(rel["lock"]["active"])
+        # 无重叠墓碑时点本来就可见（可读证据），解锁不增加也不减少
+        self.assertEqual(rel["protected_visible"], 2)
+        self.assertEqual(self.engine.next_seq, 4)
+
+        # 未知 / 已解除：409 且不升序号
+        for lid, reason in (("case-1", "already_released"), ("nope", "unknown")):
+            with self.assertRaises(Exception) as cm:
+                self.engine.release_lock(lid)
+            self.assertEqual(cm.exception.status, 409)
+            self.assertEqual(cm.exception.details["reason"], reason)
+            self.assertEqual(cm.exception.details["seq_bumped"], False)
+        self.assertEqual(self.engine.next_seq, 4)
+
+        self.assertEqual(self.engine.list_locks()["count"], 0)
+        self.assertEqual(self.engine.list_locks({"include_released": True})["count"], 1)
+
+    def test_defer_tombstone_then_effect_after_release(self):
+        self.engine.create_lock({"lock_id": "L", "metric": "cpu",
+                                 "labels": {"host": "h1"},
+                                 "from": 1000, "to": 2000})  # seq2
+        t = self.engine.write_tombstone({
+            "metric": "cpu", "labels": {"host": "h1"},
+            "from": 1000, "to": 2000})  # seq3
+        self.assertEqual(t["visible_hidden"], 0)
+        self.assertEqual(t["deferred_visible"], 2)
+        self.assertEqual(t["defer_lock_ids"], ["L"])
+        self.assertTrue(t["deferred"])
+
+        # 暂缓期间证据仍在，且受护点遇异值整批 409 不升序号
+        q = self.engine.query({"metric": "cpu", "labels": {"host": "h1"}})
+        self.assertEqual(sorted(s["value"] for s in q["samples"]), [1.0, 2.0])
+        before = self.engine.next_seq
+        with self.assertRaises(Exception) as cm:
+            self.engine.write_samples([
+                {"metric": "cpu", "labels": {"host": "h1"}, "ts": 1000, "value": 3.0}])
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(self.engine.next_seq, before)
+
+        # 头视图：受护证据仍可读（2 点），ban 解锁后墓碑立即生效
+        rel = self.engine.release_lock("L")
+        self.assertEqual(rel["protected_visible"], 0)
+        self.assertEqual(self.engine.query({"metric": "cpu", "labels": {"host": "h1"}})["samples"], [])
+        # 此后同毫秒可补写
+        w = self.engine.write_samples([
+            {"metric": "cpu", "labels": {"host": "h1"}, "ts": 1000, "value": 7.0}])
+        self.assertEqual(w["accepted"], 1)
+        q = self.engine.query({"metric": "cpu", "labels": {"host": "h1"},
+                               "from": 1000, "to": 1000})
+        self.assertEqual([s["value"] for s in q["samples"]], [7.0])
+
+    def test_create_lock_does_not_revive_deleted_points(self):
+        self.engine.write_tombstone({"metric": "cpu", "labels": {"host": "h1"},
+                                     "from": 1000, "to": 2000})  # seq2 已生效
+        r = self.engine.create_lock({"lock_id": "late", "metric": "cpu",
+                                     "labels": {"host": "h1"},
+                                     "from": 1000, "to": 2000})  # seq3
+        self.assertEqual(r["protected_visible"], 0)
+        self.assertEqual(self.engine.query(
+            {"metric": "cpu", "labels": {"host": "h1"}})["samples"], [])
+
+    def test_snapshot_view_keeps_protected_values(self):
+        self.engine.create_lock({"lock_id": "L", "metric": "cpu",
+                                 "labels": {"host": "h1"},
+                                 "from": 1000, "to": 2000})  # seq2
+        snap = self.engine.create_snapshot("pre-release")
+        self.engine.write_tombstone({"metric": "cpu", "labels": {"host": "h1"},
+                                     "from": 1000, "to": 2000})  # seq3 暂缓
+        self.engine.release_lock("L")  # seq4 墓碑生效
+        # 头视图已被屏蔽
+        self.assertEqual(self.engine.query(
+            {"metric": "cpu", "labels": {"host": "h1"}})["samples"], [])
+        # 解锁前快照仍读受护原值，且锁在该快照视图内仍视为在用
+        q = self.engine.query({"metric": "cpu", "labels": {"host": "h1"},
+                               "snapshot_id": snap["id"]})
+        self.assertEqual(sorted(s["value"] for s in q["samples"]), [1.0, 2.0])
+        snap_locks = self.engine.list_locks({"snapshot_id": snap["id"]})
+        self.assertEqual(snap_locks["count"], 1)
+        self.assertTrue(snap_locks["locks"][0]["active"])
+
+    def test_compaction_keeps_pending_tombstone_targets(self):
+        self.engine.create_lock({"lock_id": "L", "metric": "cpu",
+                                 "labels": {"host": "h1"},
+                                 "from": 1000, "to": 2000})  # seq2
+        self.engine.write_tombstone({"metric": "cpu", "labels": {"host": "h1"},
+                                     "from": 1000, "to": 2000})  # seq3 暂缓
+        c = self.engine.compact()
+        self.assertEqual(c["pruned_versions"], 0)
+        self.assertEqual(self.engine.query({"metric": "cpu",
+                                            "labels": {"host": "h1"}})["count"], 2)
+        # 解锁后仍受保护快照约束吗？无快照 -> 再压实即可清理
+        self.engine.release_lock("L")
+        c = self.engine.compact()
+        self.assertGreaterEqual(c["pruned_versions"], 2)
+        self.assertEqual(self.engine.query({"metric": "cpu",
+                                            "labels": {"host": "h1"}})["samples"], [])
+
+    def test_unrelated_series_not_slowed_by_released_history(self):
+        # 生成大量已解除锁，确认无关序列查询结果正确（索引不扫描已解除锁）
+        for i in range(50):
+            self.engine.create_lock({"lock_id": f"bulk-{i}", "metric": "other",
+                                     "from": 0, "to": 10})
+            self.engine.release_lock(f"bulk-{i}")
+        q = self.engine.query({"metric": "cpu"})
+        self.assertEqual(q["count"], 3)
+
+
+class LockFixtureRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ts-lockfix-")
+        self.out = Path(self.tmp) / "disk"
+        self.manifest = build_lock_fixture(self.out, force=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_recovery_lock_state_and_repeatability(self):
+        m = self.manifest
+        rep1 = repair_disk(self.out)
+        self.assertEqual(rep1["wal"]["truncate_offset"], m["wal"]["torn_frame_offset"])
+        self.assertTrue(rep1["wal"]["truncated"])
+        self.assertEqual({d["tx_id"] for d in rep1["discarded_transactions"]},
+                         {10, 11, 12, 20})
+        self.assertEqual({c["tx_id"] for c in rep1["committed_transactions"]},
+                         {1, 2, 3, 4, 5, 6, 7, 8, 30, 31, 32})
+        ooo = rep1["transactions"]["out_of_order_commits"]
+        self.assertTrue(any(o["tx_id"] == 2 and o["seq"] == 2 for o in ooo))
+        self.assertEqual(rep1["retained"]["max_seq"], 12)
+        removed = set(rep1["removed_residuals"])
+        for r in m["residuals"]:
+            self.assertIn(r, removed)
+            self.assertFalse((self.out / r).exists())
+
+        rep2 = repair_disk(self.out)
+        self.assertFalse(rep2["wal"]["truncated"])
+        self.assertEqual(rep2["removed_residuals"], [])
+        self.assertEqual({c["tx_id"] for c in rep2["committed_transactions"]},
+                         {1, 2, 3, 4, 5, 6, 7, 8, 30, 31, 32})
+
+    def test_recovered_lock_view_and_snapshot(self):
+        engine = Engine.open(self.out)
+        try:
+            self.assertEqual(engine.next_seq, 13)
+            locks = {l["lock_id"]: l for l in
+                     engine.list_locks({"include_released": True})["locks"]}
+            self.assertEqual(set(locks), {"L-case", "L-open", "L-seg"})
+            self.assertFalse(locks["L-case"]["active"])
+            self.assertEqual(locks["L-case"]["release_seq"], 4)
+            self.assertTrue(locks["L-open"]["active"])
+            self.assertTrue(locks["L-seg"]["active"])
+            self.assertNotIn("L-ghost", locks)
+
+            def key(s):
+                return (s["metric"], tuple(sorted(s["labels"].items())),
+                        s["ts"], s["value"])
+
+            head = sorted(key(s) for s in engine.query(
+                {"from": -10**9, "to": 10**9, "limit": 10000})["samples"])
+            expected_head = sorted(key(s) for s in self.manifest["expected"]["head_visible_samples"])
+            self.assertEqual(head, expected_head)
+            self.assertNotIn(777.0, [x[3] for x in head])
+
+            snap = sorted(key(s) for s in engine.query(
+                {"from": -10**9, "to": 10**9, "limit": 10000,
+                 "snapshot_id": "snap-fixture"})["samples"])
+            expected_snap = sorted(key(s) for s in self.manifest["expected"]["snapshot_visible_samples"])
+            self.assertEqual(snap, expected_snap)
+        finally:
+            engine.close()
+
+
 class HttpApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -510,6 +728,40 @@ class HttpApiTests(unittest.TestCase):
         st, qs = self.req("GET", "/api/v1/series?metric=gw.latency&from=0&to=5000")
         self.assertEqual(st, 200)
         self.assertGreaterEqual(qs["alive_series"], 1)
+
+    def test_lock_http_flow(self):
+        # 建锁
+        st, lk = self.req("POST", "/api/v1/locks", {
+            "lock_id": "http-case", "metric": "gw.latency",
+            "matchers": [{"key": "gateway", "op": "=", "value": "g2"}],
+            "from": 0, "to": 5000})
+        self.assertEqual(st, 201, lk)
+        self.assertTrue(lk["lock"]["active"])
+        # 重号 -> 409
+        st, e = self.req("POST", "/api/v1/locks", {
+            "lock_id": "http-case", "from": 0, "to": 1})
+        self.assertEqual(st, 409)
+        self.assertEqual(e["error"], "lock_conflict")
+        # 非法区间 -> 400
+        st, e = self.req("POST", "/api/v1/locks", {"lock_id": "x", "from": 9, "to": 1})
+        self.assertEqual(st, 400)
+        # 列表 / 详情
+        st, lst = self.req("GET", "/api/v1/locks")
+        self.assertEqual(st, 200)
+        self.assertTrue(any(x["lock_id"] == "http-case" for x in lst["locks"]))
+        st, d = self.req("GET", "/api/v1/locks/http-case")
+        self.assertEqual(st, 200)
+        self.assertEqual(d["lock"]["lock_id"], "http-case")
+        # 解锁 / 再解锁 409
+        st, rel = self.req("DELETE", "/api/v1/locks/http-case")
+        self.assertEqual(st, 200, rel)
+        self.assertFalse(rel["lock"]["active"])
+        st, e = self.req("DELETE", "/api/v1/locks/http-case")
+        self.assertEqual(st, 409)
+        st, e = self.req("DELETE", "/api/v1/locks/never")
+        self.assertEqual(st, 409)
+        st, _ = self.req("GET", "/api/v1/locks/http-case")
+        self.assertEqual(st, 404)
 
     def test_bad_requests_and_404(self):
         st, b = self.req("POST", "/api/v1/write", {"samples": []})

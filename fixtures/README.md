@@ -7,6 +7,15 @@
 python3 -m tsstore.cli fixture --out ./fixtures/abnormal-disk --force
 ```
 
+另有一份专用于**取证保留锁**异常的盘面 `abnormal-locks/`（未提交建/解锁、
+锁与墓碑乱序提交、WAL 尾半写与残件），生成命令：
+
+```bash
+python3 -m tsstore.cli fixture --out ./fixtures/abnormal-locks --kind locks --force
+```
+
+详见 `abnormal-locks/README.md` 与 `abnormal-locks/FIXTURE.json`。
+
 ## 直接恢复这份盘面
 
 ```bash

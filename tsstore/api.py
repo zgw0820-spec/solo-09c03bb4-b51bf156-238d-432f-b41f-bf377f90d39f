@@ -5,6 +5,10 @@
   GET    /api/v1/stats           盘面与引擎统计
   POST   /api/v1/write           单批原子写多条样本
   POST   /api/v1/tombstones      写带序号的标签/闭区间墓碑
+  POST   /api/v1/locks           建取证保留锁（锁号+可选指标+条件+有限闭区间）
+  GET    /api/v1/locks           列出在用锁（可选 snapshot_id/include_released）
+  GET    /api/v1/locks/{id}      单个锁详情（可选 snapshot_id）
+  DELETE /api/v1/locks/{id}      解锁（可带 snapshot_id 读快照下读数）
   POST   /api/v1/query           按标签条件+闭区间查有序样本与存活序列
   GET    /api/v1/series          同上（查询参数形式，labels/matchers 为 JSON）
   POST   /api/v1/snapshots       开只读快照（硬链接钉住当前不可变段）
@@ -113,6 +117,7 @@ def make_handler(engine: Engine):
                                       "endpoints": [
                                           f"{API_PREFIX}/write",
                                           f"{API_PREFIX}/tombstones",
+                                          f"{API_PREFIX}/locks",
                                           f"{API_PREFIX}/query",
                                           f"{API_PREFIX}/series",
                                           f"{API_PREFIX}/snapshots",
@@ -128,6 +133,21 @@ def make_handler(engine: Engine):
                     self._send_json(engine.query(self._query_dict()))
                 elif path == f"{API_PREFIX}/snapshots":
                     self._send_json({"ok": True, "snapshots": engine.list_snapshots()})
+                elif path == f"{API_PREFIX}/locks":
+                    self._send_json(engine.list_locks(self._query_dict()))
+                elif path.startswith(f"{API_PREFIX}/locks/"):
+                    lid = path[len(f"{API_PREFIX}/locks/"):]
+                    if "/" in lid or not lid:
+                        self._send_json({"error": "not_found", "message": "路径不存在"}, 404)
+                    else:
+                        q = self._query_dict()
+                        q["lock_id"] = lid
+                        res = engine.list_locks(q)
+                        if res["count"] == 0:
+                            raise StoreError(f"保留锁不存在或已解除: {lid}", status=404,
+                                             code="not_found")
+                        self._send_json({"ok": True, "lock": res["locks"][0],
+                                         "snapshot_boundary_seq": res["snapshot_boundary_seq"]})
                 elif path.startswith(f"{API_PREFIX}/snapshots/"):
                     sid = path[len(f"{API_PREFIX}/snapshots/"):]
                     if "/" in sid:
@@ -156,6 +176,8 @@ def make_handler(engine: Engine):
                     self._send_json(engine.write_samples(samples), 200)
                 elif path == f"{API_PREFIX}/tombstones":
                     self._send_json(engine.write_tombstone(body), 201)
+                elif path == f"{API_PREFIX}/locks":
+                    self._send_json(engine.create_lock(body), 201)
                 elif path == f"{API_PREFIX}/query":
                     self._send_json(engine.query(body))
                 elif path == f"{API_PREFIX}/snapshots":
@@ -173,6 +195,15 @@ def make_handler(engine: Engine):
         def do_DELETE(self):  # noqa: N802
             try:
                 path = urlsplit(self.path).path.rstrip("/")
+                lock_prefix = f"{API_PREFIX}/locks/"
+                if path.startswith(lock_prefix):
+                    lid = path[len(lock_prefix):]
+                    if "/" in lid or not lid:
+                        self._send_json({"error": "not_found", "message": "路径不存在"}, 404)
+                    else:
+                        body = self._read_json_body()
+                        self._send_json(engine.release_lock(lid, body))
+                    return
                 prefix = f"{API_PREFIX}/snapshots/"
                 if path.startswith(prefix):
                     sid = path[len(prefix):]

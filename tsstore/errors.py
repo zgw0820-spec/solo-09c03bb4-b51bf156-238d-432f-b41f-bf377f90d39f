@@ -42,3 +42,10 @@ class NotFound(StoreError):
 class ConflictState(StoreError):
     status = 409
     code = "state_conflict"
+
+
+class LockConflict(StoreError):
+    """保留锁已存在 / 不存在 / 已解除：拒绝且**不分配新序号**。"""
+
+    status = 409
+    code = "lock_conflict"

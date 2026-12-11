@@ -1,0 +1,201 @@
+{
+  "seed": 20261210,
+  "kind": "lock-forensics",
+  "wal": {
+    "path": "wal/wal.log",
+    "size": 1506,
+    "torn_frame_offset": 1455,
+    "offsets": {
+      "begin_tx1": 0,
+      "sample_tx1_a": 21,
+      "sample_tx1_b": 117,
+      "sample_tx1_c": 213,
+      "commit_tx1_seq1": 309,
+      "begin_tx2_lock": 339,
+      "lock_tx2_Lcase": 360,
+      "begin_tx3_tomb": 431,
+      "tomb_tx3": 452,
+      "commit_tx3_seq3": 515,
+      "commit_tx2_seq2": 545,
+      "begin_tx4_unlock": 575,
+      "unlock_tx4_Lcase": 596,
+      "commit_tx4_seq4": 625,
+      "begin_tx5_backfill": 655,
+      "sample_tx5_backfill": 676,
+      "commit_tx5_seq5": 772,
+      "begin_tx6": 802,
+      "sample_tx6_h3": 823,
+      "commit_tx6_seq6": 919,
+      "begin_tx7_lock": 949,
+      "lock_tx7_Lopen": 970,
+      "commit_tx7_seq7": 1041,
+      "begin_tx8_tomb": 1071,
+      "tomb_tx8": 1092,
+      "commit_tx8_seq8": 1155,
+      "begin_tx10": 1185,
+      "lock_tx10_uncommitted": 1206,
+      "begin_tx11": 1267,
+      "unlock_tx11_uncommitted": 1288,
+      "begin_tx12": 1317,
+      "sample_tx12_uncommitted": 1338,
+      "begin_tx20": 1434
+    }
+  },
+  "segment": "segments/seg-000001-lockfixture.dat",
+  "residuals": [
+    "segments/tmp/compact-deadbeef.dat.tmp",
+    "segments/compact-residual-000002.tmp",
+    "meta/state.json.tmp"
+  ],
+  "snapshot": {
+    "id": "snap-fixture",
+    "seq": 3
+  },
+  "expected": {
+    "committed_tx_ids": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      30,
+      31,
+      32
+    ],
+    "discarded_tx_ids": [
+      10,
+      11,
+      12,
+      20
+    ],
+    "out_of_order": [
+      {
+        "tx_id": 2,
+        "seq": 2,
+        "after_seq": 3
+      }
+    ],
+    "max_seq": 12,
+    "next_seq_after_recovery": 13,
+    "locks_after_recovery": [
+      {
+        "lock_id": "L-case",
+        "seq": 2,
+        "active": false,
+        "release_seq": 4
+      },
+      {
+        "lock_id": "L-open",
+        "seq": 7,
+        "active": true,
+        "release_seq": null
+      },
+      {
+        "lock_id": "L-seg",
+        "seq": 11,
+        "active": true,
+        "release_seq": null
+      }
+    ],
+    "deferred_tombstones": [
+      {
+        "tx_id": 3,
+        "seq": 3,
+        "defer_lock_ids": [
+          "L-case"
+        ],
+        "effective_seq": 4
+      },
+      {
+        "tx_id": 8,
+        "seq": 8,
+        "defer_lock_ids": [
+          "L-open"
+        ],
+        "effective_seq": null
+      },
+      {
+        "tx_id": 32,
+        "seq": 12,
+        "defer_lock_ids": [
+          "L-seg"
+        ],
+        "effective_seq": null
+      }
+    ],
+    "head_visible_samples": [
+      {
+        "metric": "cpu.usage",
+        "labels": {
+          "host": "h1",
+          "env": "prod"
+        },
+        "ts": 1000,
+        "value": 11.0
+      },
+      {
+        "metric": "cpu.usage",
+        "labels": {
+          "host": "h2",
+          "env": "prod"
+        },
+        "ts": 1000,
+        "value": 5.0
+      },
+      {
+        "metric": "cpu.usage",
+        "labels": {
+          "host": "h3",
+          "env": "prod"
+        },
+        "ts": 500,
+        "value": 50.0
+      },
+      {
+        "metric": "net.rx",
+        "labels": {
+          "host": "h1",
+          "iface": "eth0"
+        },
+        "ts": 500,
+        "value": 123.45
+      }
+    ],
+    "snapshot_visible_samples": [
+      {
+        "metric": "cpu.usage",
+        "labels": {
+          "host": "h1",
+          "env": "prod"
+        },
+        "ts": 1000,
+        "value": 10.0
+      },
+      {
+        "metric": "cpu.usage",
+        "labels": {
+          "host": "h1",
+          "env": "prod"
+        },
+        "ts": 2000,
+        "value": 20.0
+      },
+      {
+        "metric": "cpu.usage",
+        "labels": {
+          "host": "h2",
+          "env": "prod"
+        },
+        "ts": 1000,
+        "value": 5.0
+      }
+    ],
+    "discarded_sample_values": [
+      777.0,
+      42.0
+    ]
+  }
+}

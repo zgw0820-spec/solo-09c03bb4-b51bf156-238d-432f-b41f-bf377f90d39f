@@ -25,6 +25,8 @@ F_SAMPLE = 0x02
 F_TOMBSTONE = 0x03
 F_COMMIT = 0x04
 F_ABORT = 0x05
+F_LOCK = 0x06
+F_UNLOCK = 0x07
 
 # 压实检查点帧
 F_CP_BEGIN = 0x10
@@ -32,9 +34,12 @@ F_CP_SERIES = 0x11
 F_CP_POINT = 0x12
 F_CP_TOMB = 0x13
 F_CP_END = 0x14
+F_CP_LOCK = 0x15
 
 KIND_WRITE = 1
 KIND_TOMBSTONE = 2
+KIND_LOCK = 3
+KIND_UNLOCK = 4
 
 OP_EQ = 1
 OP_NE = 2
@@ -329,6 +334,68 @@ def cp_point_payload(uid: bytes, ts_ms: int, value: float, seq: int) -> bytes:
 
 def cp_tomb_payload(seq: int, spec: dict) -> bytes:
     return BinWriter().u64(seq).raw(tomb_body(spec)).bytes()
+
+
+def lock_body(lock_id: str, spec: dict) -> bytes:
+    """取证保留锁主体：锁号 + 指标/条件/闭区间（复用墓碑条件编码）。"""
+    return BinWriter().s(str(lock_id)).raw(tomb_body(spec)).bytes()
+
+
+def lock_payload(tx_id: int, lock_id: str, spec: dict) -> bytes:
+    return BinWriter().u64(tx_id).raw(lock_body(lock_id, spec)).bytes()
+
+
+def unlock_payload(tx_id: int, lock_id: str) -> bytes:
+    return BinWriter().u64(tx_id).s(str(lock_id)).bytes()
+
+
+def parse_lock(payload: bytes, with_tx: bool = True) -> dict:
+    r = BinReader(payload)
+    tx_id = r.u64() if with_tx else None
+    lock_id = r.s()
+    spec = _parse_tomb_like(r)
+    return {"tx_id": tx_id, "lock_id": lock_id, **spec}
+
+
+def parse_unlock(payload: bytes) -> dict:
+    r = BinReader(payload)
+    return {"tx_id": r.u64(), "lock_id": r.s()}
+
+
+def _parse_tomb_like(r: "BinReader") -> dict:
+    has_metric = r.u8()
+    metric = r.s() if has_metric else None
+    n = r.u16()
+    matchers = []
+    for _ in range(n):
+        key = r.s()
+        op_code = r.u8()
+        value = r.s()
+        matchers.append({"key": key,
+                         "op": "!=" if op_code == OP_NE else "=",
+                         "value": value})
+    flags = r.u8()
+    t_from = r.i64() if flags & BOUND_FROM else None
+    t_to = r.i64() if flags & BOUND_TO else None
+    return {"metric": metric, "matchers": matchers, "from": t_from, "to": t_to}
+
+
+def cp_lock_payload(seq: int, lock_id: str, spec: dict) -> bytes:
+    released = bool(spec.get("released"))
+    release_seq = int(spec.get("release_seq") or 0)
+    return (BinWriter().u64(seq).s(str(lock_id)).raw(tomb_body(spec))
+            .u8(1 if released else 0).u64(release_seq).bytes())
+
+
+def parse_cp_lock(payload: bytes) -> dict:
+    r = BinReader(payload)
+    seq = r.u64()
+    lock_id = r.s()
+    spec = _parse_tomb_like(r)
+    released = r.u8() == 1
+    release_seq = r.u64()
+    return {"seq": seq, "lock_id": lock_id, "spec": spec,
+            "released": released, "release_seq": release_seq or None}
 
 
 def cp_end_payload(seq: int, record_count: int) -> bytes:

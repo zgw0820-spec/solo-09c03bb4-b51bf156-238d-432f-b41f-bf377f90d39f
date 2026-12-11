@@ -25,12 +25,26 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import codec as C
-from .errors import BadRequest, ConflictError, NotFound
+from .errors import BadRequest, ConflictError, LockConflict, NotFound
 from .model import (
-    Matcher, canonical_labels_json, matchers_from_request, metric_from_request,
-    normalize_labels, normalize_metric, normalize_range, normalize_value,
-    point_matches, series_uid, ts_in_closed_range, uid_hex,
+    INT64_MAX, INT64_MIN, Matcher, canonical_labels_json, matchers_from_request,
+    metric_from_request, normalize_labels, normalize_lock_id, normalize_lock_range,
+    normalize_metric, normalize_range, normalize_value, point_matches, series_uid,
+    ts_in_closed_range, uid_hex,
 )
+
+
+def _matches_identity(rec, metric: str, labels: dict[str, str]) -> bool:
+    """墓碑/保留锁候选桶：只按指标与标签条件判定（不看时间）。"""
+    if rec.metric is not None and metric != rec.metric:
+        return False
+    return all(m.matches(labels) for m in rec.matchers)
+
+
+def _truthy(v) -> bool:
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on", "all")
+    return bool(v)
 from .recovery import DiskLock, Layout, atomic_write_json, repair_disk
 
 
@@ -51,6 +65,10 @@ class TombRecord:
     matchers: list[Matcher]
     t_from: int | None
     t_to: int | None
+    # 建墓碑时与之重叠、因而把它“暂缓”的在用保留锁（锁序号更早且当时未解除）。
+    # 该关系只由序号决定，恢复时可按序号重放精确重建；建锁**不会**事后加入，
+    # 因此建锁绝不复活已被墓碑删掉的点。
+    defer_locks: list["LockRecord"] = field(default_factory=list)
 
     def spec(self) -> dict:
         return {
@@ -68,12 +86,97 @@ class TombRecord:
                 return False
         return ts_in_closed_range(ts, self.t_from, self.t_to)
 
+    def effective_seq(self) -> int | None:
+        """墓碑完全生效的序号；``None`` 表示仍有暂缓锁未解除。"""
+        if not self.defer_locks:
+            return self.seq
+        release_seqs: list[int] = []
+        for lk in self.defer_locks:
+            if lk.release_seq is None:
+                return None
+            release_seqs.append(int(lk.release_seq))
+        return max([self.seq, *release_seqs])
+
+    def dormant_locks(self, boundary: int | None) -> list["LockRecord"]:
+        """在给定视图（None=头视图）内仍处于“在用”态、从而暂缓本墓碑的锁。"""
+        if boundary is None:
+            return [lk for lk in self.defer_locks if lk.release_seq is None]
+        return [lk for lk in self.defer_locks
+                if lk.release_seq is None or lk.release_seq > boundary]
+
 
 @dataclass
 class SeriesRecord:
     uid: bytes
     metric: str
     labels: dict[str, str]
+
+
+@dataclass
+class LockRecord:
+    """取证保留锁：锁号 + 可选指标/标签条件 + 有限毫秒闭区间。
+
+    * ``seq`` 为建锁事务的全局序号（也是锁进入生效态的门槛）；
+    * ``released``/``release_seq`` 记录解除事务；``release_seq`` 同时用于
+      压实闸门（语义与墓碑一致：``release_seq <= 最早在用快照 seq`` 才能物理清理）；
+    * 同一锁号可再次创建（历史记录保留，供旧快照/序号判定）；
+      同一锁号**同时只允许一个**未解除实例。
+    """
+
+    seq: int
+    tx_id: int
+    lock_id: str
+    metric: str | None
+    matchers: list[Matcher]
+    t_from: int
+    t_to: int
+    released: bool = False
+    release_seq: int | None = None
+    release_tx_id: int | None = None
+    # 运行期索引：该锁身份命中的序列 UID（不落盘，装载/建锁时重建），
+    # 让解锁读数只扫描相关序列，不随全库规模或已解除锁历史增长。
+    series_uids: list[bytes] = field(default_factory=list)
+
+    def spec(self) -> dict:
+        return {
+            "metric": self.metric,
+            "matchers": [m.to_dict() for m in self.matchers],
+            "from": self.t_from,
+            "to": self.t_to,
+        }
+
+    def covers(self, t_from: int, t_to: int) -> bool:
+        """本锁闭区间是否覆盖 [t_from, t_to]（用于拒绝宽范围墓碑）。"""
+        return self.t_from <= t_from and t_to <= self.t_to
+
+    def hits(self, metric: str, labels: dict[str, str], ts: int) -> bool:
+        if self.metric is not None and metric != self.metric:
+            return False
+        for m in self.matchers:
+            if not m.matches(labels):
+                return False
+        return ts_in_closed_range(ts, self.t_from, self.t_to)
+
+    def masks(self, metric: str, labels: dict[str, str], ts: int) -> bool:
+        """已解除的锁不再屏蔽新墓碑。"""
+        return not self.released and self.hits(metric, labels, ts)
+
+    def to_dict(self, *, include_released: bool = True) -> dict:
+        d = {
+            "lock_id": self.lock_id,
+            "seq": self.seq,
+            "tx_id": self.tx_id,
+            "metric": self.metric,
+            "matchers": [m.to_dict() for m in self.matchers],
+            "from": self.t_from,
+            "to": self.t_to,
+            "closed_interval": True,
+            "active": not self.released,
+        }
+        if include_released:
+            d["release_seq"] = self.release_seq
+            d["release_tx_id"] = self.release_tx_id
+        return d
 
 
 @dataclass
@@ -109,7 +212,14 @@ class Engine:
         self.key_index: dict[tuple[str, tuple[tuple[str, str], ...]], bytes] = {}
         self.points: dict[bytes, dict[int, list[PointVersion]]] = {}
         self.tombs: list[TombRecord] = []
+        self.locks: list[LockRecord] = []
         self.snapshots: dict[str, Snapshot] = {}
+
+        # 屏蔽索引：只把命中某序列的墓碑放进该序列的桶，避免查询无关序列时
+        # 扫描全部历史墓碑/已解除锁（历史已解除锁数量增长不影响无关读写）。
+        self._mask_index: dict[bytes, dict] = {}
+        self._active_locks: list[LockRecord] = []
+        self._active_lock_ids: dict[str, LockRecord] = {}
 
         self.next_seq = 1
         self.next_tx = 1
@@ -150,14 +260,23 @@ class Engine:
         max_tx = max((t.tx_id for t in bundle["txns"]), default=0)
         for tx in txns:
             max_seq = max(max_seq, tx.seq)
+            # 同一目录事务内先建锁后解除（或反之）按记录顺序应用
             for rec in tx.records:
-                if rec.get("_kind") == "sample":
+                kind = rec.get("_kind")
+                if kind == "sample":
                     eng._apply_sample(rec["metric"], json.loads(rec["labels_json"]),
                                       rec["ts"], rec["value"], tx.seq, tx.tx_id)
-                elif rec.get("_kind") == "tombstone":
+                elif kind == "tombstone":
                     eng._apply_tomb_spec(rec, tx.seq, tx.tx_id)
+                elif kind == "lock":
+                    eng._apply_lock_spec(rec, tx.seq, tx.tx_id)
+                elif kind == "unlock":
+                    eng._apply_unlock_spec(rec["lock_id"], tx.seq, tx.tx_id)
 
         eng.tombs.sort(key=lambda t: t.seq)
+        eng.locks.sort(key=lambda l: l.seq)
+        eng._rebuild_mask_index_locked()
+        eng._link_tombs_to_locks()
         eng.next_seq = max_seq + 1
         eng.next_tx = max(max_tx + 1, 1)
         eng._persist_state()
@@ -235,6 +354,17 @@ class Engine:
             self.tombs.append(TombRecord(
                 seq=t["seq"], tx_id=0, metric=spec.get("metric"),
                 matchers=matchers, t_from=spec.get("from"), t_to=spec.get("to")))
+        for lk in cp.locks:
+            spec = lk["spec"]
+            matchers = [Matcher(m["key"], m.get("op", "="), str(m["value"]))
+                        for m in spec.get("matchers", [])]
+            self.locks.append(LockRecord(
+                seq=lk["seq"], tx_id=0, lock_id=lk["lock_id"],
+                metric=spec.get("metric"), matchers=matchers,
+                t_from=spec.get("from"), t_to=spec.get("to"),
+                released=bool(lk.get("released")),
+                release_seq=lk.get("release_seq"),
+                release_tx_id=0 if lk.get("released") else None))
 
     def _load_snapshot_manifests(self) -> None:
         if not self.layout.snapshots_dir.exists():
@@ -261,7 +391,100 @@ class Engine:
             self.key_index[key] = uid
             self.series[uid] = SeriesRecord(uid=uid, metric=metric, labels=dict(labels))
             self.points.setdefault(uid, {})
+            self._index_series_locked(uid)
         return uid
+
+    def _index_series_locked(self, uid: bytes) -> None:
+        """把已存在的墓碑/保留锁按该序列归桶（屏蔽索引构建）。
+
+        桶只按“指标 + 标签条件”筛选；时间闭区间在逐点可见性判定时再比较。
+        """
+        sr = self.series.get(uid)
+        if sr is None:
+            return
+        self._mask_index[uid] = {
+            "tombs": [t for t in self.tombs
+                      if _matches_identity(t, sr.metric, sr.labels)],
+        }
+        for lk in self.locks:
+            if not _matches_identity(lk, sr.metric, sr.labels):
+                continue
+            if uid not in lk.series_uids:
+                lk.series_uids.append(uid)
+
+    def _rebuild_mask_index_locked(self) -> None:
+        self._mask_index = {}
+        self._active_locks = [lk for lk in self.locks if lk.release_seq is None]
+        self._active_lock_ids = {lk.lock_id: lk for lk in self._active_locks}
+        for lk in self.locks:
+            lk.series_uids = []
+        for uid in self.series:
+            self._index_series_locked(uid)
+
+    def _link_tombs_to_locks(self) -> None:
+        """恢复装载后按序号重建“墓碑 <-> 重叠保留锁”的暂缓关系。
+
+        与在线路径一致：只关联**建墓碑时已存在且仍在用**的重叠锁
+        （锁序号更早，且解除序号不早于墓碑序号）。
+        """
+        for tomb in self.tombs:
+            tomb.defer_locks = self._deferring_locks_for(tomb)
+
+    def _index_tomb_locked(self, tomb: TombRecord) -> None:
+        for uid, sr in self.series.items():
+            if _matches_identity(tomb, sr.metric, sr.labels):
+                bucket = self._mask_index.setdefault(uid, {"tombs": []})
+                bucket["tombs"].append(tomb)
+
+    def _index_lock_locked(self, lock: LockRecord) -> None:
+        self._active_locks.append(lock)
+        self._active_lock_ids[lock.lock_id] = lock
+        for uid, sr in self.series.items():
+            if _matches_identity(lock, sr.metric, sr.labels):
+                if uid not in lock.series_uids:
+                    lock.series_uids.append(uid)
+
+    def _unindex_lock_locked(self, lock: LockRecord) -> None:
+        if self._active_lock_ids.get(lock.lock_id) is lock:
+            self._active_lock_ids.pop(lock.lock_id, None)
+        self._active_locks = [lk for lk in self._active_locks if lk is not lock]
+
+    @staticmethod
+    def _ranges_overlap(a: tuple[int | None, int | None],
+                        b: tuple[int | None, int | None]) -> bool:
+        """两个闭区间是否有交集（from/to 可为无限端）。"""
+        a_lo = a[0] if a[0] is not None else INT64_MIN
+        a_hi = a[1] if a[1] is not None else INT64_MAX
+        b_lo = b[0] if b[0] is not None else INT64_MIN
+        b_hi = b[1] if b[1] is not None else INT64_MAX
+        return a_lo <= b_hi and b_lo <= a_hi
+
+    def _tomb_overlaps_lock(self, spec: dict, lock: LockRecord) -> bool:
+        """墓碑（请求条件）是否可能屏蔽该保留锁区间内的任何点。
+
+        保守策略：只要不能证明“绝对不相交”就视为重叠（宁可暂缓墓碑，
+        也不能在证据受护期间误删）。可证明不相交的情形：
+        * 时间闭区间无交集；
+        * 双方都限定了不同指标；
+        * 双方对同一标签给出互斥的 ``=``/``!=`` 条件。
+        """
+        spec_range = (spec.get("from"), spec.get("to"))
+        if not self._ranges_overlap(spec_range, (lock.t_from, lock.t_to)):
+            return False
+        if spec.get("metric") is not None and lock.metric is not None \
+                and spec["metric"] != lock.metric:
+            return False
+        for m in spec.get("matchers", []):
+            if isinstance(m, dict):
+                m = Matcher(m["key"], m.get("op", "="), str(m["value"]))
+            for lm in lock.matchers:
+                if lm.key != m.key:
+                    continue
+                if (m.op == "=" and lm.op == "=" and lm.value != m.value) \
+                        or (m.op == "=" and lm.op == "!=" and lm.value == m.value) \
+                        or (m.op == "!=" and lm.op == "=" and lm.value == m.value):
+                    return False
+        return True
 
     def _head_seq_locked(self) -> int:
         return self.next_seq - 1
@@ -275,21 +498,48 @@ class Engine:
         sr = self.series.get(uid)
         metric = sr.metric if sr else None
         labels = sr.labels if sr else {}
+        # 只检查命中该序列身份的墓碑桶；与无关序列的历史墓碑数量无关。
+        # 保留锁的保护仅针对“被该锁暂缓”的墓碑——建锁不会让更早、
+        # 已经生效的墓碑复活。
+        candidates = self._mask_index.get(uid, {}).get("tombs", [])
         for p in sorted(versions, key=lambda x: x.seq, reverse=True):
             if boundary is not None and p.seq > boundary:
                 continue
             masked = False
-            for t in self.tombs:
+            for t in candidates:
                 if boundary is not None and t.seq > boundary:
                     continue
-                if p.seq >= t.seq:
+                if not t.hits(metric or "", labels, ts):
+                    continue
+                dormant = t.dormant_locks(boundary)
+                if dormant and any(lk.hits(metric or "", labels, ts)
+                                   for lk in dormant):
+                    continue  # 受护点：暂缓墓碑在该视图内不屏蔽证据
+                # 生效序号：重叠锁全解后取各解除序号最大值（锁持有期间写入的
+                # 同毫秒点也随之被墓碑语义覆盖）；未解者不抬高该点守卫。
+                guard = t.seq
+                for lk in t.defer_locks:
+                    if lk.release_seq is None:
+                        continue
+                    if boundary is not None and lk.release_seq > boundary:
+                        continue
+                    guard = max(guard, int(lk.release_seq))
+                if p.seq >= guard:
                     continue  # 序号守卫：墓碑只屏蔽更早序号的命中点
-                if t.hits(metric or "", labels, ts):
-                    masked = True
-                    break
+                masked = True
+                break
             if not masked:
                 return p
         return None
+
+    def _lock_uids_locked(self, lock: LockRecord) -> list[bytes]:
+        """锁身份命中的序列（运行期索引；恢复/装载后按需重建）。"""
+        if lock.series_uids:
+            return lock.series_uids
+        for uid, sr in self.series.items():
+            if _matches_identity(lock, sr.metric, sr.labels):
+                lock.series_uids.append(uid)
+        return lock.series_uids
 
     def _append_wal(self, blob: bytes) -> None:
         self.layout.wal_dir.mkdir(parents=True, exist_ok=True)
@@ -434,9 +684,15 @@ class Engine:
                 "from": t_from, "to": t_to}
 
         with self._mu:
+            # 命中的在用保留锁：墓碑与之重叠时先“暂缓”，受护点不被即时屏蔽。
+            # 只扫描在用锁，已解除的历史锁不影响写入成本。
+            defer_locks = [lk for lk in self._active_locks
+                           if self._tomb_overlaps_lock(spec, lk)]
+
             # 命中统计（提交前的可见性）
             matched_versions = 0
             visible_hidden = 0
+            deferred_visible = 0
             for uid, sr in self.series.items():
                 if not point_matches(sr.metric, sr.labels, spec):
                     continue
@@ -447,6 +703,12 @@ class Engine:
                         matched_versions += 1
                     vis = self._visible_point_locked(uid, ts, None)
                     if vis is not None and vis.seq < self.next_seq:
+                        if defer_locks and any(
+                                lk.hits(sr.metric, sr.labels, ts)
+                                for lk in defer_locks):
+                            # 该点落在暂缓锁区间内 -> 本次不屏蔽，计入“暂缓”
+                            deferred_visible += 1
+                            continue
                         visible_hidden += 1
 
             seq = self.next_seq
@@ -458,8 +720,10 @@ class Engine:
             self._append_wal(b"".join(frames))
 
             rec = TombRecord(seq=seq, tx_id=tx_id, metric=metric,
-                              matchers=matchers, t_from=t_from, t_to=t_to)
+                              matchers=matchers, t_from=t_from, t_to=t_to,
+                              defer_locks=defer_locks)
             self.tombs.append(rec)
+            self._index_tomb_locked(rec)
             self.next_seq += 1
             self.next_tx += 1
             self._persist_state()
@@ -471,7 +735,183 @@ class Engine:
                                   "closed_interval": True},
                     "matched_versions": matched_versions,
                     "visible_hidden": visible_hidden,
+                    "deferred_visible": deferred_visible,
+                    "defer_lock_ids": [lk.lock_id for lk in defer_locks],
+                    "deferred": bool(defer_locks),
                     "head_seq": self._head_seq_locked()}
+
+    # ------------------------------------------------------ forensic locks
+    def create_lock(self, body: dict) -> dict:
+        """建立取证保留锁（锁号 + 可选指标 + =/!= 条件 + 有限毫秒闭区间）。
+
+        重复锁号（仍在用）、非法区间、未知/已解除锁号等错误一律**不分配序号**。
+        建锁自身不复活任何已被墓碑屏蔽的点；与在建墓碑重叠的在用墓碑回到
+        “暂缓”态，待这些锁全部解除后按解除序号生效。
+        """
+        if not isinstance(body, dict):
+            raise BadRequest("保留锁请求必须是对象")
+        lock_id = normalize_lock_id(body)
+        metric = metric_from_request(body)
+        matchers = matchers_from_request(body)
+        t_from, t_to = normalize_lock_range(body)
+        spec = {"metric": metric,
+                "matchers": [m.to_dict() for m in matchers],
+                "from": t_from, "to": t_to}
+
+        with self._mu:
+            if lock_id in self._active_lock_ids:
+                lk = self._active_lock_ids[lock_id]
+                raise LockConflict(
+                    f"保留锁已存在且仍在用: {lock_id}",
+                    details={"lock_id": lock_id, "held_seq": lk.seq,
+                             "seq_bumped": False})
+
+            seq = self.next_seq
+            tx_id = self.next_tx
+            frames = [C.encode_frame(C.F_BEGIN, C.begin_payload(tx_id)),
+                      C.encode_frame(C.F_LOCK, C.lock_payload(tx_id, lock_id, spec)),
+                      C.encode_frame(C.F_COMMIT,
+                                     C.commit_payload(tx_id, seq, C.KIND_LOCK))]
+            self._append_wal(b"".join(frames))
+
+            rec = LockRecord(seq=seq, tx_id=tx_id, lock_id=lock_id,
+                             metric=metric, matchers=matchers,
+                             t_from=t_from, t_to=t_to)
+            self.locks.append(rec)
+            self._index_lock_locked(rec)
+            self.next_seq += 1
+            self.next_tx += 1
+            self._persist_state()
+            return {"ok": True, "lock": rec.to_dict(),
+                    "protected_visible": self._count_protected_visible_locked(
+                        metric, matchers, t_from, t_to, None,
+                        lock_uids=self._lock_uids_locked(rec)),
+                    "head_seq": self._head_seq_locked()}
+    def release_lock(self, lock_id: str, body: dict | None = None) -> dict:
+        """解除取证保留锁。未知或已解除的锁号报错且不升序号。"""
+        if not isinstance(lock_id, str) or not lock_id.strip():
+            raise BadRequest("缺少锁号")
+        lock_id = lock_id.strip()
+        body = body if isinstance(body, dict) else {}
+        snapshot_id = body.get("snapshot_id") or body.get("snapshot")
+
+        with self._mu:
+            target = self._active_lock_ids.get(lock_id)
+            if target is None:
+                known = any(lk.lock_id == lock_id for lk in self.locks)
+                reason = "already_released" if known else "unknown"
+                raise LockConflict(
+                    ("保留锁已解除: " if known else "未知保留锁: ") + lock_id,
+                    details={"lock_id": lock_id, "reason": reason,
+                             "seq_bumped": False})
+
+            # 先校验快照（若给出），避免“已生效但响应 404”的半提交观感
+            boundary = None
+            if snapshot_id:
+                snap = self.snapshots.get(str(snapshot_id))
+                if snap is None:
+                    raise NotFound(f"快照不存在或已关闭: {snapshot_id}")
+                boundary = snap.seq
+
+            seq = self.next_seq
+            tx_id = self.next_tx
+            frames = [C.encode_frame(C.F_BEGIN, C.begin_payload(tx_id)),
+                      C.encode_frame(C.F_UNLOCK, C.unlock_payload(tx_id, lock_id)),
+                      C.encode_frame(C.F_COMMIT,
+                                     C.commit_payload(tx_id, seq, C.KIND_UNLOCK))]
+            self._append_wal(b"".join(frames))
+
+            target.released = True
+            target.release_seq = seq
+            target.release_tx_id = tx_id
+            self._unindex_lock_locked(target)
+            self.next_seq += 1
+            self.next_tx += 1
+            self._persist_state()
+
+            return {"ok": True, "lock": target.to_dict(),
+                    "effective_seq": target.release_seq,
+                    # 解锁后该锁区间内仍可读的受护/原始点数；与解锁前共用口径
+                    # （快照视图下仍读受护原值）。
+                    "protected_visible": self._count_protected_visible_locked(
+                        target.metric, target.matchers, target.t_from, target.t_to,
+                        boundary, lock_uids=self._lock_uids_locked(target)),
+                    "snapshot_boundary_seq": boundary,
+                    "head_seq": self._head_seq_locked()}
+
+    def list_locks(self, query: dict | None = None) -> dict:
+        """列出在用锁（默认）或全部历史锁；可传 snapshot_id 读快照视图。"""
+        q = query or {}
+        include_released = _truthy(q.get("include_released") or q.get("all"))
+        lock_id = q.get("lock_id") or q.get("id")
+        snap_id = q.get("snapshot_id") or q.get("snapshot")
+
+        with self._mu:
+            boundary = None
+            if snap_id:
+                snap = self.snapshots.get(str(snap_id))
+                if snap is None:
+                    raise NotFound(f"快照不存在或已关闭: {snap_id}")
+                boundary = snap.seq
+
+            def visible(lk: LockRecord) -> bool:
+                # 快照视图：只看建锁序号 <= 快照边界；解除在其后则该视图仍视为在用
+                if boundary is not None:
+                    return lk.seq <= boundary
+                return include_released or not lk.released
+            out = []
+            for lk in sorted(self.locks, key=lambda x: x.seq):
+                if lock_id is not None and lk.lock_id != str(lock_id):
+                    continue
+                if not visible(lk):
+                    continue
+                d = lk.to_dict()
+                if boundary is not None and not lk.released:
+                    d["active"] = True
+                elif boundary is not None and lk.release_seq is not None \
+                        and lk.release_seq > boundary:
+                    d["active"] = True
+                if d["active"]:
+                    d["protected_visible"] = self._count_protected_visible_locked(
+                        lk.metric, lk.matchers, lk.t_from, lk.t_to, boundary,
+                        lock_uids=self._lock_uids_locked(lk))
+                out.append(d)
+            return {"ok": True, "snapshot_boundary_seq": boundary,
+                    "count": len(out), "locks": out,
+                    "active_count": sum(1 for d in out if d["active"]),
+                    "protected_visible": sum(d.get("protected_visible", 0)
+                                             for d in out)}
+
+    def _count_protected_visible_locked(self, metric, matchers, t_from, t_to,
+                                        boundary, lock_uids=None) -> int:
+        """统计锁区间内当前（或快照视图下）仍然可见的受护点数。
+
+        即该视图下锁范围内仍可读到的证据点：既包括尚待墓碑清理的原始点，
+        也包括被重叠墓碑暂缓保护的点；已被生效墓碑屏蔽的点不计入。
+        给定 ``lock_uids``（锁命中的序列）时只扫描这些序列，避免随全库规模
+        或已解除锁历史线性增长。
+        """
+        if lock_uids is not None:
+            candidates_uids = list(dict.fromkeys(
+                uid for uid in lock_uids if uid in self.series))
+        else:
+            candidates_uids = list(self.series)
+        count = 0
+        for uid in candidates_uids:
+            sr = self.series.get(uid)
+            if sr is None:
+                continue
+            if metric is not None and sr.metric != metric:
+                continue
+            if not all(m.matches(sr.labels) for m in matchers):
+                continue
+            for ts in self.points.get(uid, {}):
+                if not ts_in_closed_range(ts, t_from, t_to):
+                    continue
+                if self._visible_point_locked(uid, ts, boundary) is None:
+                    continue
+                count += 1
+        return count
 
     def _apply_sample(self, metric: str, labels: dict, ts: int, value: float,
                       seq: int, tx_id: int) -> None:
@@ -484,9 +924,48 @@ class Engine:
     def _apply_tomb_spec(self, rec: dict, seq: int, tx_id: int) -> None:
         matchers = [Matcher(m["key"], m.get("op", "="), str(m["value"]))
                     for m in rec.get("matchers", [])]
-        self.tombs.append(TombRecord(
+        tomb = TombRecord(
             seq=seq, tx_id=tx_id, metric=rec.get("metric"),
-            matchers=matchers, t_from=rec.get("from"), t_to=rec.get("to")))
+            matchers=matchers, t_from=rec.get("from"), t_to=rec.get("to"))
+        # 重放按 seq 升序：此刻 self.locks 恰为“建墓碑时已存在”的锁。
+        # 其中在建墓碑时仍在用（尚未解除或解除序号晚于本墓碑）的重叠锁暂缓它。
+        tomb.defer_locks = self._deferring_locks_for(tomb)
+        self.tombs.append(tomb)
+        self._index_tomb_locked(tomb)
+
+    def _deferring_locks_for(self, tomb: TombRecord) -> list["LockRecord"]:
+        out = []
+        for lk in self.locks:
+            if lk.seq >= tomb.seq:
+                continue
+            if lk.release_seq is not None and lk.release_seq < tomb.seq:
+                continue  # 建墓碑前已解除：不影响
+            if self._tomb_overlaps_lock(tomb.spec(), lk):
+                out.append(lk)
+        return out
+
+    def _apply_lock_spec(self, rec: dict, seq: int, tx_id: int) -> None:
+        matchers = [Matcher(m["key"], m.get("op", "="), str(m["value"]))
+                    for m in rec.get("matchers", [])]
+        lock = LockRecord(
+            seq=seq, tx_id=tx_id, lock_id=rec["lock_id"],
+            metric=rec.get("metric"), matchers=matchers,
+            t_from=rec.get("from"), t_to=rec.get("to"))
+        self.locks.append(lock)
+        self._index_lock_locked(lock)
+        # 注意：建锁**不**把既有墓碑拉回暂缓态——已被墓碑删除的点绝不复活。
+        # 只有之后新建、与本锁重叠的墓碑才会被暂缓（见 write_tombstone）。
+        # 空实现：建锁不改变既有墓碑的暂缓关系（见 _apply_lock_spec 注释）。
+        return
+
+    def _apply_unlock_spec(self, lock_id: str, seq: int, tx_id: int) -> None:
+        for lk in reversed(self.locks):
+            if lk.lock_id == lock_id and not lk.released:
+                lk.released = True
+                lk.release_seq = seq
+                lk.release_tx_id = tx_id
+                self._unindex_lock_locked(lk)
+                return
 
     # ---------------------------------------------------------------- query
     def query(self, body: dict) -> dict:
@@ -674,6 +1153,7 @@ class Engine:
                                    for f in s.files}
                 series_out, points_out, tombs_out, stats = \
                     self._build_checkpoint_state_locked(prune, oldest_snap_seq)
+                locks_out = [lk for lk in self.locks]
                 gen = self._next_file_gen()
                 cp_name = f"cp-{gen:06d}-{uuid.uuid4().hex[:8]}.dat"
                 tmp_name = f"compact-{uuid.uuid4().hex[:12]}.dat.tmp"
@@ -683,7 +1163,7 @@ class Engine:
 
             # 锁外做文件 IO：并发写/读继续进行
             self._write_checkpoint(tmp_path, final_path, base_seq, created_ms,
-                                   series_out, points_out, tombs_out)
+                                   series_out, points_out, tombs_out, locks_out)
 
             with self._mu:
                 head_now = self._head_seq_locked()
@@ -732,14 +1212,21 @@ class Engine:
             }
 
     def _build_checkpoint_state_locked(self, prune: bool, oldest_snap_seq: int | None):
-        """按压实闸门决定哪些旧版本可物理丢弃。"""
+        """按压实闸门决定哪些旧版本可物理丢弃。
+
+        墓碑只有在**已经生效**（重叠保留锁全解）且 生效序号 <= 最早在用快照
+        边界时才可物理清理；暂缓中的墓碑绝不清理其目标点。其它与锁无关的
+        可安全墓碑仍按原规则清理（保留锁不拦无关清理）。
+        """
         safe_tombs = []
         for t in self.tombs:
             if not prune:
                 continue
-            # 墓碑不晚于最早在用快照 => 所有在用快照的边界都包含该墓碑
-            if oldest_snap_seq is None or t.seq <= oldest_snap_seq:
-                safe_tombs.append(t)
+            eff = t.effective_seq()
+            if eff is None:
+                continue  # 暂缓墓碑：屏蔽尚未生效，不物理清理
+            if oldest_snap_seq is None or eff <= oldest_snap_seq:
+                safe_tombs.append((t, eff))
 
         retained_points: list[PointVersion] = []
         pruned = 0
@@ -747,8 +1234,8 @@ class Engine:
             for ts, vers in self.points.get(uid, {}).items():
                 for p in vers:
                     drop = False
-                    for t in safe_tombs:
-                        if p.seq < t.seq and t.hits(sr.metric, sr.labels, ts):
+                    for t, eff in safe_tombs:
+                        if p.seq < eff and t.hits(sr.metric, sr.labels, ts):
                             drop = True
                             break
                     if drop:
@@ -762,7 +1249,8 @@ class Engine:
             "pruned_versions": pruned, "removed_series": removed_series}
 
     def _write_checkpoint(self, tmp_path: Path, final_path: Path, seq: int,
-                          created_ms: int, series_out, points_out, tombs_out) -> None:
+                          created_ms: int, series_out, points_out, tombs_out,
+                          locks_out=()) -> None:
         frames = [C.encode_frame(C.F_CP_BEGIN, C.cp_begin_payload(seq, created_ms))]
         for sr in series_out:
             frames.append(C.encode_frame(
@@ -774,7 +1262,15 @@ class Engine:
                 C.F_CP_POINT, C.cp_point_payload(p.uid, p.ts, p.value, p.seq)))
         for t in tombs_out:
             frames.append(C.encode_frame(C.F_CP_TOMB, C.cp_tomb_payload(t.seq, t.spec())))
-        record_count = len(series_out) + len(points_out) + len(tombs_out)
+        for lk in locks_out:
+            frames.append(C.encode_frame(
+                C.F_CP_LOCK, C.cp_lock_payload(lk.seq, lk.lock_id, {
+                    **lk.spec(),
+                    "released": lk.released,
+                    "release_seq": lk.release_seq,
+                })))
+        record_count = (len(series_out) + len(points_out) + len(tombs_out)
+                        + len(locks_out))
         frames.append(C.encode_frame(C.F_CP_END, C.cp_end_payload(seq, record_count)))
         tmp_path.parent.mkdir(parents=True, exist_ok=True)
         data = b"".join(frames)
@@ -826,6 +1322,8 @@ class Engine:
                 "point_versions": sum(len(v) for byts in self.points.values()
                                       for v in byts.values()),
                 "tomestones": len(self.tombs),
+                "lock_count": len(self.locks),
+                "active_lock_count": len(self._active_locks),
                 "snapshot_count": len(self.snapshots),
                 "snapshots": self.list_snapshots(),
                 "segment_files": seg_files,

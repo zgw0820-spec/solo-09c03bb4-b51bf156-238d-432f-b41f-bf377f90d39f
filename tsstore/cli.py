@@ -16,7 +16,7 @@ import sys
 
 from . import __version__
 from .engine import Engine
-from .fixture import build_fixture
+from .fixture import build_fixture, build_lock_fixture
 from .recovery import DiskLock, Layout, repair_disk
 
 
@@ -51,15 +51,20 @@ def _cmd_init(args) -> int:
 
 
 def _cmd_fixture(args) -> int:
-    manifest = build_fixture(args.out, seed=args.seed, force=args.force)
+    kind = getattr(args, "kind", "abnormal")
+    builder = build_lock_fixture if kind == "locks" else build_fixture
+    manifest = builder(args.out, seed=args.seed, force=args.force)
     exp = manifest["expected"]
-    print(f"[tsstore] 异常盘面已生成: {args.out} (seed={args.seed})")
+    print(f"[tsstore] 异常盘面已生成: {args.out} (kind={kind}, seed={args.seed})")
     print(f"  WAL 半写截断偏移 = {manifest['wal']['torn_frame_offset']}")
     print(f"  应提交事务: {exp['committed_tx_ids']}")
     print(f"  应丢弃事务: {exp['discarded_tx_ids']}")
     print(f"  乱序提交:   {exp['out_of_order']}")
+    if "locks_after_recovery" in exp:
+        print(f"  恢复后锁态: {exp['locks_after_recovery']}")
     print(f"  压实残件:   {len(manifest['residuals'])} 个")
-    print(f"  期望可见样本 {len(exp['visible_samples'])} 条；清单: "
+    vis = exp.get("visible_samples", exp.get("head_visible_samples", []))
+    print(f"  期望可见样本 {len(vis)} 条；清单: "
           f"{os.path.join(args.out, 'FIXTURE.json')}")
     return 0
 
@@ -144,6 +149,8 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--out", required=True)
     f.add_argument("--seed", type=int, default=20261210)
     f.add_argument("--force", action="store_true")
+    f.add_argument("--kind", choices=["abnormal", "locks"], default="abnormal",
+                   help="abnormal=WAL/墓碑异常盘面；locks=保留锁异常盘面")
     f.set_defaults(func=_cmd_fixture)
 
     r = sub.add_parser("recover", help="恢复异常盘面并输出报告")

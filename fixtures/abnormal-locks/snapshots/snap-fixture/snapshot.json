@@ -1,0 +1,8 @@
+{
+  "id": "snap-fixture",
+  "name": "pre-release",
+  "seq": 3,
+  "created_ms": 1700000000003,
+  "files": [],
+  "rotated_wal_segment": null
+}

@@ -24,6 +24,15 @@ MVCC 只读快照、硬链接钉盘、非阻塞刷盘压实，以及可重复的
 | 墓碑后同毫秒补写新值可见且不与被删值冲突 | 冲突裁决只认**当前可见值**：旧点被墓碑屏蔽后该毫秒无可见值，补写获得更高 `seq`，越过墓碑序号守卫，直接可见 |
 | 开关只读快照 | `POST/GET/DELETE /api/v1/snapshots[/{id}]`；快照是只读边界 + 段文件硬链接 pin |
 | 按标签与区间查有序样本和存活序列 | `POST /api/v1/query`（或 `GET /api/v1/series`）：样本按 `(ts, metric, labels)` 排序，返回 `samples` 与 `series`（区间内有可见样本的存活序列及计数/首末时间） |
+| 取证保留锁：按锁号+可选指标+`=`/`!=` 条件+有限毫秒闭区间建/解锁 | `POST /api/v1/locks`、`DELETE /api/v1/locks/{id}`；`lock_id` 必填、`from`/`to` 必须成对给出（有限闭区间）；同号在用 → `409 lock_conflict`，缺边界/区间非法 → `400`，未知或已解除 → `409`，且**均不分配序号** |
+| 可查当前或快照下的在用锁与受护可见点数 | `GET /api/v1/locks[?snapshot_id=..&include_released=1]`、`GET /api/v1/locks/{id}`；响应含 `locks[].active`、`protected_visible`、`snapshot_boundary_seq` |
+| 建锁不复活已删点 | 建锁只登记保护范围；已生效墓碑屏蔽的点仍不可见（暂缓关系在建墓碑时由序号确定，建锁不回溯） |
+| 锁内空位可补写并受护；受护点遇异值整批 409 拒收 | 空位写入正常落盘并进入锁范围；与当前可见受护值冲突 → `409`、整批不落、序号不升 |
+| 新墓碑即时屏蔽无锁点并返回暂缓数 | 墓碑响应新增 `deferred`/`defer_lock_ids`/`deferred_visible`：重叠在用锁区间内的点暂缓屏蔽，锁外的命中点立即屏蔽 |
+| 重叠锁全解后暂缓墓碑立即生效，此后同毫秒方可补写 | 墓碑生效序号 = `max(tomb.seq, 各重叠锁 release_seq)`；生效后同毫秒补写可见 |
+| 解锁前快照仍读受护原值；仅当屏蔽已生效且无更早快照才物理清理 | 快照边界内的锁仍视为在用；压实闸门改用**生效序号**并跳过暂缓墓碑（不影响无锁目标的正常清理） |
+| 建解锁与压实不挡并发读写；无关序列不随已解除锁历史变慢 | 建/解锁在状态锁内仅 O(1) 记账 + WAL；查询按“序列 → 墓碑/锁”索引桶扫描，已解除锁不进入查询路径 |
+| 内部异常盘面覆盖锁异常（未提交建解锁、乱序提交、尾半写、残件） | `python -m tsstore.cli fixture --out DIR --kind locks`，附 `FIXTURE.json`；见 `fixtures/abnormal-locks/` |
 | 建快照占盘不随未变段增长 | 建快照先把活动 WAL **改名轮转**为不可变段（移动不复制），再对当前 `segments/*.dat` 逐个 `os.link` 硬链接到 `snapshots/<id>/pin/`；只增加目录项/引用，不复制数据块，快照钉住的段集固定，后续新段不进入快照 |
 | 刷盘压实不挡并发读写 | 压实先在状态锁内复制不可变状态引用，临时段写入/`fsync`/原子改名均在锁外；独立 `_compact_lock` 只串行化压实彼此；HTTP 为线程化服务器，写提交仍串行保证序号 |
 | 仅当墓碑不晚于最早在用快照才物理清旧点、剔除空序列 | 压实闸门：`tomb.seq <= min(open_snapshot.seq)`（无快照时全部放行）才把该墓碑屏蔽的旧版本从检查点剔除；无保留点的序列从检查点目录剔除 |
@@ -75,7 +84,7 @@ docker compose --profile tools run --rm recover-fixture    # 恢复并打印 JSO
 ```bash
 GET /healthz
 GET /                       # 端点清单
-GET /api/v1/stats           # 序号、序列/版本/墓碑/快照计数、段文件与盘占用、最近恢复报告
+GET /api/v1/stats           # 序号、序列/版本/墓碑/锁/快照计数、段文件与盘占用、最近恢复报告
 GET /api/v1/recovery-report
 ```
 
@@ -134,6 +143,56 @@ GET /api/v1/recovery-report
 - `from`/`to` 均为毫秒且**闭区间**（端点命中）；均可省略表示无限端。
 - 响应含墓碑 `id="T<seq>"`、`seq`、`matched_versions`（命中的全部历史版本数）、
   `visible_hidden`（本次新屏蔽的当前可见点数）。
+- 若命中**在用取证保留锁**的重叠区间，墓碑会先“暂缓”：`deferred=true`、
+  `defer_lock_ids` 列出暂缓它的锁，`deferred_visible` 为本次暂缓屏蔽的可见点数，
+  `visible_hidden` 只计锁区间外即时屏蔽的点。重叠锁全部解除后墓碑立即生效，
+  生效序号取 `max(tomb.seq, 各锁 release_seq)`。
+
+### 3.3.1 取证保留锁（兼容原接口的新增端点）
+
+排障取证时需要锁住选定标签与时段的指标点，防止宽范围墓碑误删证据，
+同时不拦截其余清理。保留锁与墓碑共享同一套标签条件与序号体系。
+
+`POST /api/v1/locks`
+
+```json
+{
+  "lock_id": "case-2026-0142",
+  "metric": "gw.latency",
+  "matchers": [{"key": "gateway", "op": "=", "value": "g1"},
+               {"key": "env",     "op": "!=", "value": "prod"}],
+  "labels": {"route": "/api/x"},
+  "from": 1700000000000,
+  "to":   1700000005000
+}
+```
+
+- `lock_id` 必填（也可写作 `id`/`name`），最大 128 字符；
+- `metric` 可选；`matchers`/`labels`(=)/`labels_ne`(!=) 语义与墓碑完全一致；
+- `from`/`to` **必须成对给出**且构成有限毫秒闭区间（只支持有限端）；
+- 成功 `201`：`{"ok":true,"lock":{...},"protected_visible":N,"head_seq":H}`；
+- 同号仍在用 → `409 lock_conflict`（`details.seq_bumped=false`）；
+  缺边界/区间非法/锁号非法 → `400`；错误均不分配序号；
+- 建锁**不会复活**已被墓碑删除的点（只保护当前可见与未来写入的点）。
+- 建锁不分配“屏蔽”语义本身，只登记保护范围；宽范围墓碑只要与在用锁重叠，
+  就会暂缓命中锁区间的部分，锁外命中点仍即时屏蔽，其余清理不受影响。
+
+`GET /api/v1/locks[?snapshot_id=..&include_released=1&lock_id=..]`
+
+默认只列在用锁；带 `snapshot_id` 时按快照边界返回该视图下的在用锁
+（建锁 `seq <= 边界`；解除序号晚于边界者在该视图内仍视为在用）。
+每项含 `active`、`release_seq`、条件与闭区间；在用项另含 `protected_visible`
+（该锁区间内当前可见的证据点数），响应含 `active_count` 与合计 `protected_visible`。
+
+`GET /api/v1/locks/{id}` 单个锁详情（不存在或已解除 → `404`）。
+
+`DELETE /api/v1/locks/{id}`（可带 `{"snapshot_id": "..."}` 读快照下读数）
+
+- 成功：`{"ok":true,"lock":{...},"effective_seq":R,"protected_visible":N,
+  "snapshot_boundary_seq":S|null}`；
+- 未知锁号或已解除 → `409 lock_conflict`（`details.reason` 为
+  `unknown`/`already_released`），不升序号；
+- 解锁使重叠的暂缓墓碑立即生效；此后同毫秒方可补写新值。
 
 ### 3.4 查询有序样本与存活序列
 
@@ -174,6 +233,7 @@ GET /api/v1/recovery-report
 ```
 
 - 不传 `snapshot_id` 查当前头视图（墓碑已生效）；传入则读该快照边界视图。
+- 若查询点落在仍在用的保留锁区间，则即使存在（暂缓的）墓碑也返回受护原值。
 - `GET /api/v1/series?metric=...&from=...&to=...&snapshot_id=...&labels=<URL编码JSON>`
   提供等价的 GET 形式（`labels`/`labels_ne`/`matchers` 为 JSON 字符串）。
 
@@ -272,12 +332,24 @@ python3 -m tsstore.cli serve --data-dir ./fixture-disk --port 8081
 - 恢复后头视图恰好 6 条可见样本、3 个存活序列；`next_seq=8`；
 - 再跑一次 `recover`：不再截断/清残，丢弃与保留集合完全一致（重复恢复一致）。
 
+### 4.2 取证保留锁异常盘面（`fixtures/abnormal-locks/`）
+
+同一生成器另有 `--kind locks` 变体（`fixtures/abnormal-locks/`，说明见其
+`README.md`），覆盖：
+
+- 锁/墓碑**乱序提交**（COMMIT 文件序 `1,3,2,4`，恢复按 seq 重排后墓碑被更早的锁暂缓）；
+- **未提交**建锁 `L-ghost`、未提交解锁 `L-open`、未提交脏样本 777/42；
+- WAL 尾半写 SAMPLE 帧（截断偏移 `1455`，截除 51 字节）与 3 个压实/meta 残件；
+- 合法已封段含在用锁 `L-seg` 与其暂缓墓碑；固定快照清单 `snap-fixture`（边界 seq=3）；
+- 恢复后锁态 `L-case`（已解除）、`L-open`/`L-seg`（在用），头视图 4 条、
+  快照视图 3 条样本，`next_seq=13`；重复恢复完全一致。
+
 ---
 
 ## 5. 测试与自检
 
 ```bash
-# 单元/集成测试（14 个用例，含 HTTP、并发压实、夹具恢复、重启一致性）
+# 单元/集成测试（23 个用例，含锁生命周期、锁夹具恢复、HTTP、并发压实、重启一致性）
 python3 -m unittest discover -s tests -v
 
 # 子进程级端到端冒烟（真实 CLI 服务 + HTTP 全场景 + 夹具恢复后起服务）
@@ -289,7 +361,9 @@ bash scripts/run_tests.sh
 
 测试覆盖：标签归一/身份、批原子性、幂等与冲突不升序号、墓碑序号守卫与同毫秒补写、
 `=`/`!=` 与闭区间边界、快照隔离、压实闸门与退位段删除、检查点+快照跨重启、
-8 写线程 + 3 读线程 + 并发压实、夹具恢复两次一致性、HTTP 全流程与错误码。
+8 写线程 + 3 读线程 + 并发压实、夹具恢复两次一致性、HTTP 全流程与错误码；
+保留锁的建/解/重号/未知/非法区间不升序号、暂缓墓碑与全解后即时生效、
+建锁不复活已删点、快照下受护读数、压实不清理暂缓目标、锁夹具恢复与重复恢复一致。
 
 ---
 
